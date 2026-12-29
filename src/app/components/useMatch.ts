@@ -5,7 +5,10 @@ import {
   type CellValue,
 } from "./useConnect4";
 import { findBestBlastTarget } from "./blast";
-import { getBestMove, getBestBlastMove, type Difficulty } from "./connect4AI";
+import { landingRow } from "./boardDiff";
+import type { Difficulty } from "./difficulty";
+import { requestAnalysis, requestBotAction } from "./engineClient";
+import type { EngineAction, MatchMove, Position } from "./engineTypes";
 import type { GameMode } from "./StartScreen";
 import type { OnlineMatchTransport, Role } from "./room";
 import { colorFor } from "./room";
@@ -20,6 +23,7 @@ import {
   playDrop,
   playBlast,
   playWin,
+  playLose,
   playDraw,
   playTimerTick,
   playTimerUrgent,
@@ -52,6 +56,9 @@ import {
  *    `hover()` and the Match plays its cue.
  *  - `onGameEnd` fires at most once per Match identity — restoring a decided
  *    Match Snapshot cannot record its winner again.
+ *  - Assists are local and bot only: `undo` takes back the last human move (and
+ *    the bot's reply), `requestHint` names the engine's best move. Either marks
+ *    the Match `assisted`, which keeps its result off the Leaderboard.
  *
  * Online play goes through the Match sync module (`matchSync.ts`), which owns
  * the wire: revisions, envelopes, duplicate detection, the Match Snapshot
@@ -74,7 +81,15 @@ export interface UseMatchOptions {
   transport?: OnlineMatchTransport;
   /** The Role this player holds online. Outlives the transport, which is gone once the Room fails. */
   role?: Role;
-  onGameEnd: (winner: "red" | "yellow" | "draw") => void;
+  onGameEnd: (winner: "red" | "yellow" | "draw", summary: MatchSummary) => void;
+}
+
+/** What a finished Match leaves behind, beyond its winner. */
+export interface MatchSummary {
+  /** Every applied move in order. Empty when a snapshot repair lost the start of the log. */
+  moves: MatchMove[];
+  /** A hint or an undo was used. */
+  assisted: boolean;
 }
 
 export interface UseMatchReturn {
@@ -119,6 +134,20 @@ export interface UseMatchReturn {
 
   /** Hover cue: inputs signal a hover, the Match plays it when sound is on. */
   hover: () => void;
+
+  // Move log and assists
+  /** Every applied move in order, each with the Position it was played from. */
+  moves: MatchMove[];
+  /** A hint or an undo was used in this Match: its result stays casual. */
+  assisted: boolean;
+  canUndo: boolean;
+  /** Take back the last human move (against the bot, its reply too). True when applied. */
+  undo: () => boolean;
+  canHint: boolean;
+  /** The suggested move while one is showing; cleared by the next move. */
+  hint: EngineAction | null;
+  /** Ask the engine for the best move on this turn. */
+  requestHint: () => Promise<void>;
 }
 
 export function useMatch({
@@ -134,8 +163,11 @@ export function useMatch({
   const game = useConnect4({ timerDuration, blastTokens });
 
   const [blastMode, setBlastMode] = useState(false);
-  const [botThinking, setBotThinking] = useState(false);
-  const botMoveTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [moves, setMoves] = useState<MatchMove[]>([]);
+  const [assisted, setAssisted] = useState(false);
+  const [hint, setHint] = useState<EngineAction | null>(null);
+  /** A snapshot restore dropped the start of the move log. */
+  const partialLogRef = useRef(false);
 
   // Pre-game countdown
   const [countdown, setCountdown] = useState(4);
@@ -174,13 +206,23 @@ export function useMatch({
     }
   }, []);
 
-  /** Apply a Drop, Blast or Timeout for the current player. False when the rules reject it. */
+  /** Apply a Drop, Blast or Timeout for the current player, whoever plays it, and
+   *  sound it. False, and silent, when the rules reject it. */
   const applyAction = useCallback((action: MatchAction) => {
     const liveGame = gameRef.current;
-    if (action.type === "timeout") return liveGame.timeoutTurn();
-    return action.type === "drop"
-      ? liveGame.dropPiece(action.col)
+    const before = positionOf(liveGame);
+    const applied =
+      action.type === "timeout" ? liveGame.timeoutTurn()
+      : action.type === "drop" ? liveGame.dropPiece(action.col)
       : liveGame.blastPiece(action.row, action.col);
+    if (!applied) return false;
+    setMoves((prev) => [...prev, { player: before.toMove, action, before }]);
+    setHint(null);
+    if (soundRef.current) {
+      if (action.type === "drop") playDrop(landingRow(before.board, action.col) ?? undefined);
+      else if (action.type === "blast") playBlast();
+    }
+    return true;
   }, []);
 
   /** Start a fresh Match under `id` after a new countdown. The winner of the
@@ -190,6 +232,10 @@ export function useMatch({
     const { winner } = gameRef.current;
     gameRef.current.resetGame(winner === "red" || winner === "yellow" ? winner : undefined);
     setMatchId(id);
+    setMoves([]);
+    partialLogRef.current = false;
+    setAssisted(false);
+    setHint(null);
     setBlastMode(false);
     clearWinnerOverlay();
     setCountdown(4);
@@ -199,7 +245,6 @@ export function useMatch({
   // Online: hand the transport to a Match sync that applies, rematches, and restores.
   useEffect(() => {
     if (!transport) return;
-    const myTransportColor = colorFor(transport.role);
     const sync = createMatchSync({
       transport,
       match: {
@@ -216,21 +261,14 @@ export function useMatch({
             countdown: countdownRef.current,
           };
         },
-        apply: (action) => {
-          const byOpponent = gameRef.current.currentPlayer !== myTransportColor;
-          if (!applyAction(action)) return false;
-          // The local human's moves sound from the board UI; the opponent's sound here.
-          if (byOpponent && soundRef.current) {
-            if (action.type === "drop") playDrop();
-            else if (action.type === "blast") playBlast();
-          }
-          return true;
-        },
+        apply: applyAction,
         rematch: startFresh,
         // All state setters run in one synchronous batch: one render, no half-restored Match.
         restore: (snapshot) => {
           gameRef.current.restore(snapshot);
           setMatchId(snapshot.matchId);
+          setMoves([]);
+          partialLogRef.current = true;
           setCountdown(snapshot.countdown);
           setBlastMode(false);
         },
@@ -264,9 +302,9 @@ export function useMatch({
     if (gameMode === "online") {
       if (gameRef.current.currentPlayer === myColor) syncRef.current?.play({ type: "timeout" });
     } else {
-      gameRef.current.timeoutTurn();
+      applyAction({ type: "timeout" });
     }
-  }, [clockExpired, game.currentPlayer, gameMode, myColor]);
+  }, [clockExpired, game.currentPlayer, gameMode, myColor, applyAction]);
 
   // Tick the countdown
   useEffect(() => {
@@ -292,18 +330,21 @@ export function useMatch({
   useEffect(() => {
     if (!game.winner || recordedMatchIdRef.current === matchId) return;
     recordedMatchIdRef.current = matchId;
-    onGameEnd(game.winner as "red" | "yellow" | "draw");
-    if (game.winner === "red" || game.winner === "yellow") {
-      if (soundEnabled) playWin();
-    } else {
-      if (soundEnabled) playDraw();
+    onGameEnd(game.winner as "red" | "yellow" | "draw", {
+      moves: partialLogRef.current ? [] : moves,
+      assisted,
+    });
+    if (soundEnabled) {
+      if (game.winner === "draw") playDraw();
+      else if (gameMode === "local" || game.winner === myColor) playWin();
+      else playLose();
     }
 
     const delay = game.winner === "draw" ? 1500 : 3000;
     winnerOverlayTimeoutRef.current = setTimeout(() => {
       setShowWinnerOverlay(true);
     }, delay);
-  }, [game.winner, matchId, onGameEnd, soundEnabled]);
+  }, [game.winner, matchId, onGameEnd, soundEnabled, moves, assisted, gameMode, myColor]);
 
   // Clear winner display when the game resets
   useEffect(() => {
@@ -325,39 +366,22 @@ export function useMatch({
     }
   }, [game.timer, game.winner, soundEnabled, game.timerEnabled, countdown]);
 
-  // Bot reply — blast intelligence first, then a normal drop
+  // Bot reply. The cleanup abandons a search whose turn is gone (a restart, an
+  // undo), so nothing outlives the turn it was thinking about.
+  const botToMove =
+    gameMode === "bot" && game.currentPlayer === "yellow" && !game.winner && countdown === 0;
   useEffect(() => {
-    if (gameMode !== "bot") return;
-    if (game.currentPlayer !== "yellow") return;
-    if (game.winner) return;
-    if (botThinking) return;
-    if (countdown > 0) return;
-
-    setBotThinking(true);
-
-    botMoveTimeout.current = setTimeout(() => {
-      if (game.yellowBlastToken) {
-        const blastDecision = getBestBlastMove(game.board, "yellow", "red", difficulty);
-        if (blastDecision && blastDecision.shouldBlast) {
-          game.blastPiece(blastDecision.row, blastDecision.col);
-          if (soundEnabled) playBlast();
-          setBotThinking(false);
-          return;
-        }
-      }
-
-      const col = getBestMove(game.board, "yellow", "red", difficulty);
-      if (col >= 0) {
-        game.dropPiece(col);
-        if (soundEnabled) playDrop();
-      }
-      setBotThinking(false);
+    if (!botToMove) return;
+    let abandoned = false;
+    const pause = setTimeout(async () => {
+      const action = await requestBotAction({ position: positionOf(gameRef.current), difficulty });
+      if (!abandoned && action) applyAction(action);
     }, 400 + Math.random() * 400);
-
     return () => {
-      if (botMoveTimeout.current) clearTimeout(botMoveTimeout.current);
+      abandoned = true;
+      clearTimeout(pause);
     };
-  }, [gameMode, game.currentPlayer, game.winner, game.board, difficulty, soundEnabled, countdown, game.yellowBlastToken]);
+  }, [botToMove, game.board, difficulty, applyAction]);
 
   // ─── Move verbs ───
 
@@ -375,10 +399,6 @@ export function useMatch({
         : applyAction(action);
       if (!applied) return false;
       if (action.type === "blast") setBlastMode(false);
-      if (soundRef.current) {
-        if (action.type === "drop") playDrop();
-        else playBlast();
-      }
       return true;
     },
     [gameMode, applyAction],
@@ -397,6 +417,50 @@ export function useMatch({
   const hover = useCallback(() => {
     if (soundRef.current) playHover();
   }, []);
+
+  // ─── Assists (local and bot only) ───
+
+  const assistable = gameMode !== "online" && countdown === 0 && !game.winner;
+
+  /** The move `undo` returns to: the last one a human chose. -1 when there is none. */
+  let undoIndex = assistable ? moves.length - 1 : -1;
+  while (
+    undoIndex >= 0 &&
+    (moves[undoIndex].action.type === "timeout" || (gameMode === "bot" && moves[undoIndex].player === "yellow"))
+  ) {
+    undoIndex--;
+  }
+
+  const undo = useCallback(() => {
+    if (undoIndex < 0) return false;
+    const { before } = moves[undoIndex];
+    gameRef.current.restore({
+      ...before,
+      currentPlayer: before.toMove,
+      winner: null,
+      winningCells: null,
+      timer: timerDuration,
+    });
+    setMoves(moves.slice(0, undoIndex));
+    setAssisted(true);
+    setHint(null);
+    setBlastMode(false);
+    if (soundRef.current) playClick();
+    return true;
+  }, [moves, undoIndex, timerDuration]);
+
+  const canHint = assistable && !hint && !(gameMode === "bot" && game.currentPlayer === "yellow");
+
+  const requestHint = useCallback(async () => {
+    if (!canHint) return;
+    setAssisted(true);
+    const asked = positionOf(gameRef.current);
+    const [best] = await requestAnalysis(asked);
+    // The turn may have moved on while the engine was thinking; a Timeout passes
+    // it without touching the Board.
+    const { board, currentPlayer } = gameRef.current;
+    if (best && board === asked.board && currentPlayer === asked.toMove) setHint(best.action);
+  }, [canHint]);
 
   const canReset = gameMode !== "online" || (!onlinePaused && game.winner !== null);
 
@@ -448,5 +512,27 @@ export function useMatch({
     autoBlast,
     reset,
     hover,
+
+    moves,
+    assisted,
+    canUndo: undoIndex >= 0,
+    undo,
+    canHint,
+    hint,
+    requestHint,
+  };
+}
+
+function positionOf(game: {
+  board: Board;
+  currentPlayer: "red" | "yellow";
+  redBlastToken: boolean;
+  yellowBlastToken: boolean;
+}): Position {
+  return {
+    board: game.board,
+    toMove: game.currentPlayer,
+    redBlastToken: game.redBlastToken,
+    yellowBlastToken: game.yellowBlastToken,
   };
 }

@@ -25,6 +25,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
+    document
+      .querySelector('meta[name="theme-color"]')
+      ?.setAttribute("content", theme === "dark" ? "#1E1E1E" : "#F5F3F0");
     localStorage.setItem("make4_theme", theme);
   }, [theme]);
 

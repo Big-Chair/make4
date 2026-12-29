@@ -11,7 +11,7 @@ Shared nouns for the game. Use these names in code and discussion.
 
 ## Match
 - **Match** — one playable game session across any mode (local, bot, online), from the pre-game **countdown** through to a decided **winner**. The **move pipeline** that turns a player's intent into a board change.
-- Implemented by `useMatch` (`src/app/components/useMatch.ts`) — a deep module over the Rules engine (`rules.ts`), the AI (`connect4AI`), and the **Match sync** (`matchSync.ts`) over the online transport (`OnlineMatchTransport`).
+- Implemented by `useMatch` (`src/app/components/useMatch.ts`) — a deep module over the Rules engine (`rules.ts`), the **Engine** (`engineClient.ts`), and the **Match sync** (`matchSync.ts`) over the online transport (`OnlineMatchTransport`).
 - **Match sync** (`matchSync.ts`) — the Match side of the online wire, with no React and no clock. It owns the Match revision, the Match message envelopes (`protocolVersion`) and their decoding, duplicate detection, the Match Snapshot handshake, and rematch legality. `useMatch` speaks to it only in actions — play/apply a Drop, Blast or Timeout, start a rematch, restore a snapshot — and never builds or reads a message.
 - Interface: four verbs — `drop(col)`, `blast(row, col)`, `autoBlast()`, `reset()` — where `drop`, `blast` and `autoBlast` return `true` only when the Match applied the move — plus read-only board/turn/countdown/winner state for rendering, and `canReset` (false online until the Match is decided).
 - Invariants the Match owns so callers don't re-derive them:
@@ -21,9 +21,21 @@ Shared nouns for the game. Use these names in code and discussion.
   - replying as the bot;
   - applying the opponent's broadcast;
   - recording the winner at most once per Match identity (`onGameEnd`).
+- **Move log** (`moves`) — every applied move with its player and the Position it was played from. A rematch clears it; an online snapshot restore loses its start, so `onGameEnd` then reports no moves rather than a partial log.
+- **Assist** — a **hint** (the Engine's best move) or an **undo** (back to the last human move). Local and bot only. Using either makes the Match **assisted**: its result is casual and never reaches the Leaderboard, whatever its timer.
 - `GameScreen` is the **render layer** over a Match: it holds only presentation state (Spotify, leaderboard, token editor, SFX volume).
 - **Inputs** — the board (click, keyboard) and the **hand-tracking input** (camera gestures) are dumb sources: they call the Match's verbs and its `hover()` cue, and own no sound, sound setting, or blast-mode logic.
 - **Hand-tracking input** (`DesktopHandTracking`, lazy-loaded with MediaPipe) owns the hand state. It publishes two views through `handInput.ts` — the camera status (toolbar toggle) and the hand pointer (the board's column arrows) — which readers subscribe to directly; hand state never passes through `GameScreen`.
+
+## Engine
+- **Position** (`engineTypes.ts`) — what the rules need to continue a Match: Board, player to move, both Blast Tokens.
+- **Engine** (`engine.ts`) — the pure search over Positions, Blasts included for both sides. `engineClient.ts` is its only entrance: it runs the search in a Web Worker, or on the main thread with a smaller budget where Workers are missing.
+- **Difficulty** (`difficulty.ts`) — Easy, Medium, Hard, Master: names, colours and turn timers in one list. Master shares Hard's 30 s, so its wins land on the Hard Leaderboard tab.
+- **Match review** (`reviewMatch.ts`, `MatchReview`) — after a Match, compares each logged move with the Engine's best and labels it.
+
+## Player progress
+- **Progress** (`progress.ts`) — this device's record: games, streaks, wins per Difficulty, achievements. Local storage only, never sent to the server, and separate from the Leaderboard. An assisted win counts as a game played and nothing more.
+- **Daily Blast** (`puzzle.ts`, `PuzzleScreen`) — one puzzle per calendar day, the same for everyone: red forces a win in N of their own moves. Puzzles come from a fixed bank (`puzzleBank.ts`), each verified by the solver to have exactly one winning first move.
 
 ## Modes & roles
 - **GameMode** — `"local" | "bot" | "online"`.

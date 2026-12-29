@@ -3,6 +3,7 @@ import { useState, useRef, useCallback, useEffect, useImperativeHandle, forwardR
 import { motion, AnimatePresence } from "motion/react";
 import { X, Upload, Check, ZoomIn, ZoomOut, Move } from "lucide-react";
 import { uploadTokenImage, getTokenImageUrl } from "./api";
+import { useModalPanel } from "./useModalPanel";
 import {
   DEFAULT_PALETTE,
   type TokenConfig,
@@ -279,6 +280,7 @@ export function TokenCustomizer({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const cropperRef = useRef<ImageCropperHandle>(null);
   const pendingSaveRef = useRef(false);
+  const panelRef = useModalPanel({ isOpen, onClose });
 
   // Reset state when modal opens with new config
   useEffect(() => {
@@ -435,7 +437,12 @@ export function TokenCustomizer({
             initial={{ scale: 0.9, y: 20 }}
             animate={{ scale: 1, y: 0 }}
             exit={{ scale: 0.9, y: 20 }}
-            className="rounded-2xl p-5 sm:p-6 w-[90vw] max-w-md relative"
+            ref={panelRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Customize ${playerName}'s token`}
+            tabIndex={-1}
+            className="rounded-2xl p-5 sm:p-6 w-[90vw] max-w-md relative outline-none"
             style={{
               background: "linear-gradient(180deg, #2C2C2C 0%, #1E1E1E 100%)",
               border: `2px solid ${defaultColors.accent}30`,
@@ -445,6 +452,7 @@ export function TokenCustomizer({
             {/* Close */}
             <button
               onClick={onClose}
+              aria-label="Close"
               className="absolute top-4 right-4 w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer"
               style={{ background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.1)" }}
             >

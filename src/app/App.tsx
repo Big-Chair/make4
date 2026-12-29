@@ -3,12 +3,22 @@ import { RouterProvider } from "react-router-dom";
 import { router } from "./routes";
 import { StartScreen, GameMode } from "./components/StartScreen";
 import { GameScreen } from "./components/GameScreen";
-import { Difficulty } from "./components/connect4AI";
+import { botName, difficultyInfo, type Difficulty } from "./components/difficulty";
 import { recordGame, fetchStats, recordVisit, type SiteStats } from "./components/api";
-import { save as saveToken, type TokenConfig } from "./components/tokens";
+import { getSlotToken, save as saveToken, type TokenConfig } from "./components/tokens";
 import { OnlineLobby } from "./components/OnlineLobby";
 import { useRoom } from "./components/useRoom";
 import { persistsMatchResult } from "./components/matchResult";
+import type { MatchSummary } from "./components/useMatch";
+import type { MatchMove } from "./components/engineTypes";
+import { colorFor } from "./components/room";
+import { recordFinishedMatch, type Achievement } from "./components/progress";
+import { ProgressCard } from "./components/ProgressCard";
+import { ResultBadges } from "./components/ResultBadges";
+import { MatchReview } from "./components/MatchReview";
+import { DailyPuzzleCard } from "./components/DailyPuzzleCard";
+import { PuzzleScreen } from "./components/PuzzleScreen";
+import { loadSetup, storeSetup, type Setup } from "./components/startSetup";
 import { ThemeProvider } from "./components/ThemeContext";
 
 export interface Scoreboard {
@@ -21,9 +31,15 @@ export default function App() {
   return <RouterProvider router={router} />;
 }
 
+/** Carry a choice made during a Match into the remembered setup, if there is one. */
+function rememberSetup(change: Partial<Setup>) {
+  const setup = loadSetup();
+  if (setup) storeSetup({ ...setup, ...change });
+}
+
 export function GameApp() {
   // ── State ──
-  const [screen, setScreen] = useState<"start" | "lobby" | "game">("start");
+  const [screen, setScreen] = useState<"start" | "lobby" | "game" | "puzzle">("start");
   const [gameMode, setGameMode] = useState<GameMode>("local");
   const [difficulty, setDifficulty] = useState<Difficulty>("medium");
   const [score, setScore] = useState<Scoreboard>({ red: 0, yellow: 0, draws: 0 });
@@ -37,6 +53,8 @@ export function GameApp() {
   const [p2Token, setP2Token] = useState<TokenConfig>({ type: "default" });
   const [initialRoomCode, setInitialRoomCode] = useState<string | null>(null);
   const [siteStats, setSiteStats] = useState<SiteStats | null>(null);
+  /** The last finished Match, for the result card: its moves to review and the badges it earned. */
+  const [finished, setFinished] = useState<{ moves: MatchMove[]; unlocked: Achievement[] } | null>(null);
 
   // The owning Room Module. An online Match starts from its Match input and
   // nothing else: Role, participants, timer, and Blast-token setting.
@@ -118,7 +136,7 @@ export function GameApp() {
     setGameMode(mode);
     if (diff) setDifficulty(diff);
     setPlayer1Name(p1 || "Player 1");
-    setPlayer2Name(mode === "bot" ? `Bot (${diff || "medium"})` : (p2 || "Player 2"));
+    setPlayer2Name(mode === "bot" ? botName(diff || "medium") : (p2 || "Player 2"));
     setLastPlayerName(p1 || "Player 1");
     if (timer !== undefined) setLocalTimerDuration(timer);
     if (sound !== undefined) setSoundEnabled(sound);
@@ -134,15 +152,24 @@ export function GameApp() {
   const p1TokenEffective = onlineMatch ? onlineMatch.participants.red.token : p1Token;
   const p2TokenEffective = onlineMatch ? onlineMatch.participants.yellow.token : p2Token;
 
-  const handleGameEnd = async (winner: "red" | "yellow" | "draw") => {
+  /** The colours this device's player holds: both when two people share it. */
+  const myColor = colorFor(onlineMatch?.role ?? "host");
+
+  const handleGameEnd = async (winner: "red" | "yellow" | "draw", { moves, assisted }: MatchSummary) => {
+    const result = gameMode === "local" ? "none" : winner === "draw" ? "draw" : winner === myColor ? "win" : "loss";
+    setFinished({
+      moves,
+      unlocked: recordFinishedMatch({ mode: gameMode, difficulty, result, myColor, moves, assisted }),
+    });
+
     setScore((prev) => ({
       ...prev,
       ...(winner === "draw" ? { draws: prev.draws + 1 } : { [winner]: prev[winner] + 1 }),
     }));
 
-    // Both peers keep local score; only a timed Match persists, and online only
-    // the host of a live Room — a no-contest Room never records a result.
-    if (persistsMatchResult({ gameMode, timerDuration, room: onlineMatch })) {
+    // Both peers keep local score; only a timed, unassisted Match persists, and
+    // online only the host of a live Room — a no-contest Room never records a result.
+    if (persistsMatchResult({ gameMode, timerDuration, assisted, room: onlineMatch })) {
       const mappedWinner = winner === "red" ? "player1" : winner === "yellow" ? "player2" : "draw";
       await recordGame(p1Name, p2Name, mappedWinner, gameMode, timerDuration);
     }
@@ -172,6 +199,14 @@ export function GameApp() {
           onResetScore={() => setScore({ red: 0, yellow: 0, draws: 0 })}
           leaderboardPlayerName={lastPlayerName || undefined}
           siteStats={siteStats}
+          dailySlot={<DailyPuzzleCard onPlay={() => setScreen("puzzle")} />}
+          progressSlot={<ProgressCard />}
+        />
+      ) : screen === "puzzle" ? (
+        <PuzzleScreen
+          onExit={() => setScreen("start")}
+          soundEnabled={loadSetup()?.sound ?? soundEnabled}
+          token={getSlotToken("p1") ?? undefined}
         />
       ) : screen === "lobby" ? (
         <OnlineLobby
@@ -196,13 +231,15 @@ export function GameApp() {
           timerDuration={timerDuration}
           blastTokens={blastTokens}
           soundEnabled={soundEnabled}
-          onSoundToggle={() => setSoundEnabled((s) => !s)}
+          onSoundToggle={() => {
+            setSoundEnabled(!soundEnabled);
+            rememberSetup({ sound: !soundEnabled });
+          }}
           onDifficultyChange={(d) => {
             setDifficulty(d);
-            setPlayer2Name(`Bot (${d})`);
-            // Adjust timer per difficulty: Hard=30s, Medium=35s, Easy=40s
-            const DIFFICULTY_TIMER: Record<string, number> = { easy: 40, medium: 35, hard: 30 };
-            if (localTimerDuration > 0) setLocalTimerDuration(DIFFICULTY_TIMER[d] ?? 40);
+            rememberSetup({ difficulty: d });
+            setPlayer2Name(botName(d));
+            if (localTimerDuration > 0) setLocalTimerDuration(difficultyInfo(d).timer);
           }}
           p1Token={p1TokenEffective}
           p2Token={p2TokenEffective}
@@ -211,6 +248,19 @@ export function GameApp() {
           roomNotice={onlineMatch?.notice ?? null}
           onP1TokenChange={handleP1TokenChange}
           onP2TokenChange={handleP2TokenChange}
+          resultExtra={finished && (
+            <>
+              <ResultBadges unlocked={finished.unlocked} />
+              <MatchReview
+                moves={finished.moves}
+                p1Label={p1Name}
+                p2Label={p2Name}
+                reviewColors={gameMode === "local" ? ["red", "yellow"] : [myColor]}
+                p1Token={p1TokenEffective}
+                p2Token={p2TokenEffective}
+              />
+            </>
+          )}
         />
       )}
     </div>

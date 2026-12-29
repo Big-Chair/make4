@@ -24,34 +24,38 @@ function getCtx(): AudioContext {
   return audioCtx;
 }
 
-/* ── Helper: play a tone ───────────────────────────────────────────── */
-function tone(
-  freq: number,
-  type: OscillatorType,
-  duration: number,
-  volume = 0.15,
-  delay = 0,
-  rampDown = true,
-) {
+/* ── Helper: an oscillator with a decaying envelope ────────────────── */
+function voice(opts: {
+  freq: number;
+  /** Glide to this pitch over the note. */
+  to?: number;
+  type?: OscillatorType;
+  duration: number;
+  volume: number;
+  delay?: number;
+}) {
   const ctx = getCtx();
+  const start = ctx.currentTime + (opts.delay ?? 0);
+  const end = start + opts.duration;
   const osc = ctx.createOscillator();
   const gain = ctx.createGain();
-  osc.type = type;
-  osc.frequency.value = freq;
-  gain.gain.setValueAtTime(volume * masterVolume, ctx.currentTime + delay);
-  if (rampDown) {
-    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + delay + duration);
-  }
+  osc.type = opts.type ?? "sine";
+  osc.frequency.setValueAtTime(opts.freq, start);
+  if (opts.to) osc.frequency.exponentialRampToValueAtTime(opts.to, end);
+  // Exponential ramps cannot start or end at zero.
+  gain.gain.setValueAtTime(Math.max(0.0001, opts.volume * masterVolume), start);
+  gain.gain.exponentialRampToValueAtTime(0.0001, end);
   osc.connect(gain);
   gain.connect(ctx.destination);
-  osc.start(ctx.currentTime + delay);
-  osc.stop(ctx.currentTime + delay + duration);
+  osc.start(start);
+  osc.stop(end);
 }
 
 /* ── Helper: noise burst (for impacts / explosions) ────────────────── */
-function noiseBurst(duration: number, volume = 0.1, delay = 0) {
+function noiseBurst(opts: { duration: number; volume: number; delay?: number; freq?: number }) {
   const ctx = getCtx();
-  const bufferSize = ctx.sampleRate * duration;
+  const start = ctx.currentTime + (opts.delay ?? 0);
+  const bufferSize = Math.ceil(ctx.sampleRate * opts.duration);
   const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
   const data = buffer.getChannelData(0);
   for (let i = 0; i < bufferSize; i++) {
@@ -60,104 +64,103 @@ function noiseBurst(duration: number, volume = 0.1, delay = 0) {
   const source = ctx.createBufferSource();
   source.buffer = buffer;
   const gain = ctx.createGain();
-  gain.gain.setValueAtTime(volume * masterVolume, ctx.currentTime + delay);
-  gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + delay + duration);
+  gain.gain.setValueAtTime(Math.max(0.0001, opts.volume * masterVolume), start);
+  gain.gain.exponentialRampToValueAtTime(0.0001, start + opts.duration);
 
   // Bandpass filter for coloring
   const filter = ctx.createBiquadFilter();
   filter.type = "bandpass";
-  filter.frequency.value = 800;
+  filter.frequency.value = opts.freq ?? 800;
   filter.Q.value = 1;
 
   source.connect(filter);
   filter.connect(gain);
   gain.connect(ctx.destination);
-  source.start(ctx.currentTime + delay);
-  source.stop(ctx.currentTime + delay + duration);
+  source.start(start);
+  source.stop(start + opts.duration);
 }
 
 /* ── Sound effects ─────────────────────────────────────────────────── */
 
-/** Token drop — a satisfying thud with a short pitch sweep */
-export function playDrop() {
-  const ctx = getCtx();
-  const osc = ctx.createOscillator();
-  const gain = ctx.createGain();
-  osc.type = "sine";
-  osc.frequency.setValueAtTime(300, ctx.currentTime);
-  osc.frequency.exponentialRampToValueAtTime(80, ctx.currentTime + 0.12);
-  gain.gain.setValueAtTime(0.45 * masterVolume, ctx.currentTime);
-  gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.15);
-  osc.connect(gain);
-  gain.connect(ctx.destination);
-  osc.start(ctx.currentTime);
-  osc.stop(ctx.currentTime + 0.15);
-  // Impact noise
-  noiseBurst(0.06, 0.15);
+/**
+ * Token drop: a short falling whistle, then a knock and a small bounce as it
+ * lands. `row` (0 top .. 5 bottom) times the landing to the fall and lowers the
+ * knock the deeper the piece goes.
+ */
+export function playDrop(row?: number) {
+  const depth = row ?? 3;
+  // Matches the board's fall: constant acceleration over row + 1.5 cells.
+  const land = 0.13 * Math.sqrt(depth + 1.5) + 0.02;
+  const pitch = 330 - depth * 24;
+
+  voice({ freq: 720, to: 420, duration: land, volume: 0.04 });
+  voice({ freq: pitch, to: pitch * 0.35, duration: 0.14, volume: 0.45, delay: land });
+  noiseBurst({ duration: 0.05, volume: 0.18, delay: land, freq: 1100 });
+  voice({ freq: pitch * 0.9, to: pitch * 0.45, duration: 0.07, volume: 0.14, delay: land + 0.1 });
 }
 
 /** Column hover — very subtle tick */
 export function playHover() {
-  tone(1200, "sine", 0.04, 0.10);
+  voice({ freq: 1200, duration: 0.04, volume: 0.1 });
 }
 
-/** Win celebration — ascending arpeggio fanfare */
+/** Win celebration — ascending arpeggio, a held chord and sparkle */
 export function playWin() {
   const notes = [523, 659, 784, 1047]; // C5, E5, G5, C6
   notes.forEach((freq, i) => {
-    tone(freq, "triangle", 0.3, 0.30, i * 0.12);
+    voice({ freq, type: "triangle", duration: 0.3, volume: 0.28, delay: 0.25 + i * 0.1 });
   });
-  // Sparkle
-  tone(1568, "sine", 0.5, 0.15, 0.5);
-  tone(2093, "sine", 0.4, 0.10, 0.6);
+  for (const freq of [523, 659, 784]) {
+    voice({ freq, type: "triangle", duration: 0.8, volume: 0.12, delay: 0.65 });
+  }
+  voice({ freq: 1568, duration: 0.5, volume: 0.14, delay: 0.7 });
+  voice({ freq: 2093, duration: 0.4, volume: 0.1, delay: 0.82 });
+  noiseBurst({ duration: 0.4, volume: 0.05, delay: 0.65, freq: 6000 });
+}
+
+/** Loss — a soft falling minor line */
+export function playLose() {
+  [392, 370, 311].forEach((freq, i) => {
+    voice({ freq, type: "triangle", duration: 0.28, volume: 0.22, delay: 0.25 + i * 0.18 });
+  });
+  voice({ freq: 262, to: 196, type: "triangle", duration: 0.7, volume: 0.22, delay: 0.8 });
 }
 
 /** Draw — neutral descending two-tone */
 export function playDraw() {
-  tone(440, "triangle", 0.25, 0.25, 0);
-  tone(349, "triangle", 0.35, 0.25, 0.2);
+  voice({ freq: 440, type: "triangle", duration: 0.25, volume: 0.25 });
+  voice({ freq: 349, type: "triangle", duration: 0.35, volume: 0.25, delay: 0.2 });
 }
 
-/** Blast explosion — rumbling boom with noise */
+/** Blast explosion — crack, sub thump, then clattering debris */
 export function playBlast() {
-  const ctx = getCtx();
-  // Low boom sweep
-  const osc = ctx.createOscillator();
-  const gain = ctx.createGain();
-  osc.type = "sawtooth";
-  osc.frequency.setValueAtTime(200, ctx.currentTime);
-  osc.frequency.exponentialRampToValueAtTime(40, ctx.currentTime + 0.3);
-  gain.gain.setValueAtTime(0.40 * masterVolume, ctx.currentTime);
-  gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
-  osc.connect(gain);
-  gain.connect(ctx.destination);
-  osc.start(ctx.currentTime);
-  osc.stop(ctx.currentTime + 0.35);
-  // Noise crackle
-  noiseBurst(0.25, 0.30);
-  // Higher debris
-  tone(600, "square", 0.08, 0.12, 0.05);
-  tone(900, "square", 0.06, 0.08, 0.1);
+  noiseBurst({ duration: 0.07, volume: 0.4, freq: 2500 });
+  voice({ freq: 200, to: 40, type: "sawtooth", duration: 0.35, volume: 0.3 });
+  voice({ freq: 90, to: 30, duration: 0.45, volume: 0.45 });
+  noiseBurst({ duration: 0.3, volume: 0.3, freq: 500 });
+  [900, 620, 760, 480].forEach((freq, i) => {
+    voice({ freq, to: freq * 0.6, type: "square", duration: 0.05, volume: 0.07, delay: 0.09 + i * 0.06 });
+  });
 }
 
 /** Timer tick — used when timer ≤ 5 */
 export function playTimerTick() {
-  tone(880, "sine", 0.06, 0.20);
+  voice({ freq: 880, duration: 0.06, volume: 0.2 });
 }
 
 /** Timer urgent — double beep at ≤ 3 */
 export function playTimerUrgent() {
-  tone(1000, "square", 0.05, 0.25, 0);
-  tone(1000, "square", 0.05, 0.25, 0.1);
+  voice({ freq: 1000, type: "square", duration: 0.05, volume: 0.25 });
+  voice({ freq: 1000, type: "square", duration: 0.05, volume: 0.25, delay: 0.1 });
 }
 
 /** Button click — generic UI interaction */
 export function playClick() {
-  tone(800, "sine", 0.05, 0.15);
+  voice({ freq: 800, duration: 0.05, volume: 0.15 });
 }
 
 /** Game reset / new game */
 export function playReset() {
-  tone(523, "triangle", 0.12, 0.20, 0);
-  tone(784, "triangle", 0.15, 0.20, 0.08);
+  voice({ freq: 523, type: "triangle", duration: 0.12, volume: 0.2 });
+  voice({ freq: 784, type: "triangle", duration: 0.15, volume: 0.2, delay: 0.08 });
 }

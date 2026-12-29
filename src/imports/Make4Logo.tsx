@@ -1,8 +1,9 @@
 import svgPaths from "./svg-clwe1dpi0i";
 
+/** The front lettering is white in the artwork; it follows the text colour so the light theme shows it. */
 export default function Make4Logo() {
   return (
-    <div className="relative size-full" data-name="make4-logo">
+    <div className="relative size-full [&_g_g:last-child_path]:fill-[var(--g-text)]" data-name="make4-logo">
       <svg className="absolute block size-full" fill="none" preserveAspectRatio="none" viewBox="0 0 208.586 48.7687">
         <g clipPath="url(#clip0_17_12)" id="make4-logo">
           <g id="Union">

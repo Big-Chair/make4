@@ -7,6 +7,7 @@ import type { TokenConfig } from "./tokens";
 import { MiniToken } from "./MiniToken";
 import { g } from "./ThemeContext";
 import { useLeaderboard } from "./leaderboardQuery";
+import { useModalPanel } from "./useModalPanel";
 
 interface LeaderboardDrawerProps {
   isOpen: boolean;
@@ -142,6 +143,7 @@ function DrawerPlayerRow({
 export function LeaderboardDrawer({ isOpen, onClose, viewingPlayerName }: LeaderboardDrawerProps) {
   const { tabs, level, selectLevel, refresh, loading, players, viewingPlayerBelowList, isViewingPlayer, tokenFor } =
     useLeaderboard({ viewingPlayerName, active: isOpen });
+  const panelRef = useModalPanel({ isOpen, onClose });
 
   return (
     <AnimatePresence>
@@ -164,7 +166,12 @@ export function LeaderboardDrawer({ isOpen, onClose, viewingPlayerName }: Leader
             animate={{ x: 0 }}
             exit={{ x: "100%" }}
             transition={{ type: "spring", damping: 28, stiffness: 300 }}
-            className="fixed top-0 right-0 h-full z-50 flex flex-col"
+            ref={panelRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Leaderboard"
+            tabIndex={-1}
+            className="fixed top-0 right-0 h-full z-50 flex flex-col outline-none"
             style={{
               width: "min(380px, calc(100vw - 48px))",
               background: "linear-gradient(180deg, #252525 0%, #1A1A1A 100%)",
@@ -223,6 +230,7 @@ export function LeaderboardDrawer({ isOpen, onClose, viewingPlayerName }: Leader
                   whileHover={{ scale: 1.1 }}
                   whileTap={{ scale: 0.9 }}
                   onClick={onClose}
+                  aria-label="Close leaderboard"
                   className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer"
                   style={{
                     background: "rgba(255,255,255,0.05)",
